@@ -2,7 +2,7 @@
 # CodeDNA pre-commit hook
 # Per design doc §6.2: exits 0 on any CodeDNA error (C9 - never block workflow)
 
-set -e
+set -euo pipefail
 
 DAEMON_URL="${CODEDNA_DAEMON_URL:-http://127.0.0.1:7842}"
 CLIENT_HEADER="X-CodeDNA-Client: pre-commit-hook"
@@ -44,12 +44,16 @@ scan_file() {
         return 0
     fi
     
+    # Build JSON safely (file paths can contain quotes/backslashes/newlines).
+    local payload
+    payload=$(python3 -c 'import json,sys; print(json.dumps({"repo_id": sys.argv[1], "file_path": sys.argv[2], "language": "python"}))' "$repo_id" "$file_path")
+
     # Call the scan API
     local response
     response=$(curl -s --connect-timeout 5 -X POST \
         -H "$CLIENT_HEADER" \
         -H "Content-Type: application/json" \
-        -d "{\"repo_id\":\"$repo_id\",\"file_path\":\"$file_path\",\"language\":\"python\"}" \
+        -d "$payload" \
         "$DAEMON_URL/api/v1/scan/file" 2>/dev/null)
     
     if [ $? -eq 0 ]; then
@@ -97,7 +101,7 @@ main() {
         
         # Create a temporary file for scanning
         tmp_file=$(mktemp)
-        echo "$staged_content" > "$tmp_file"
+        printf '%s' "$staged_content" > "$tmp_file"
         
         scan_file "$tmp_file"
         

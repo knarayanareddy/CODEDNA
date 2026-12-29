@@ -4,6 +4,7 @@ Per ADR-002: Subprocess IPC model with stdin/stdout JSON protocol.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import subprocess
@@ -13,6 +14,10 @@ from pathlib import Path
 from typing import Optional, List
 
 logger = logging.getLogger(__name__)
+
+MAX_SCAN_CONTENT_BYTES = 1_048_576
+MAX_SCANNER_STDERR_CHARS = 500
+SCANNER_TIMEOUT_SECONDS = 2.0
 
 
 @dataclass
@@ -74,7 +79,18 @@ async def invoke_scanner(
         baseline_vector: Optional 32-dim baseline vector for comparison
     """
     start_time = time.time()
+
+    if len(content.encode("utf-8", errors="replace")) > MAX_SCAN_CONTENT_BYTES:
+        return ScannerResult(
+            score=None,
+            partial_vector=None,
+            latency_ms=(time.time() - start_time) * 1000,
+            error=f"Content exceeds maximum size of {MAX_SCAN_CONTENT_BYTES} bytes",
+            degraded=True,
+        )
+
     scanner_path = get_rust_scanner_path()
+    process = None
     
     if scanner_path is None:
         # Use Python fallback - compute score from feature vector
@@ -117,22 +133,25 @@ async def invoke_scanner(
         request_json = json.dumps(request) + "\n"
         stdout, stderr = await asyncio.wait_for(
             process.communicate(input=request_json.encode()),
-            timeout=2.0,
+            timeout=SCANNER_TIMEOUT_SECONDS,
         )
         
         latency_ms = (time.time() - start_time) * 1000
+        stderr_text = stderr.decode(errors="replace")[:MAX_SCANNER_STDERR_CHARS]
         
         if process.returncode != 0:
-            logger.error(f"Scanner exited with code {process.returncode}: {stderr.decode()}")
+            logger.error(f"Scanner exited with code {process.returncode}: {stderr_text}")
             return ScannerResult(
                 score=None,
                 partial_vector=None,
                 latency_ms=latency_ms,
-                error=f"Scanner error: {stderr.decode()}",
+                error=f"Scanner error: {stderr_text}",
                 degraded=True,
             )
         
         response = json.loads(stdout.decode().strip())
+        if not isinstance(response, dict):
+            raise ValueError("Scanner returned a non-object response")
         
         return ScannerResult(
             score=response.get("score"),
@@ -143,9 +162,12 @@ async def invoke_scanner(
         )
         
     except asyncio.TimeoutError:
-        logger.error("Scanner timed out after 2s")
-        if process:
-            process.kill()
+        logger.error("Scanner timed out after %.1fs", SCANNER_TIMEOUT_SECONDS)
+        if process is not None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(process.wait(), timeout=1.0)
         return ScannerResult(
             score=None,
             partial_vector=None,

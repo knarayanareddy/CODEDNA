@@ -20,7 +20,11 @@ DEFAULT_CONFIG = {
 def get_config_dir() -> Path:
     home = Path.home()
     config_dir = home / ".codedna"
-    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(config_dir, 0o700)
+    except OSError:
+        pass
     return config_dir
 
 def get_log_dir() -> Path:
@@ -42,8 +46,19 @@ def load_config_file() -> dict:
     return {}
 
 def save_config_file(config: dict) -> None:
-    with open(get_config_dir() / "config.json", "w") as f:
-        json.dump(config, f, indent=2)
+    """Atomically write config with owner-only permissions."""
+    config_path = get_config_dir() / "config.json"
+    tmp_path = config_path.with_name("config.json.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(config, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, config_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 def get_config_value(key: str, default: Any = None) -> Any:
     config = load_config_file()

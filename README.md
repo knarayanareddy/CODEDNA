@@ -165,20 +165,25 @@ All API endpoints require `X-CodeDNA-Client` header.
 
 ## Development
 
-### Running Tests
+### Setup and checks
 
 ```bash
-# Run all tests
-python -m pytest tests/ -v
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install -r requirements.txt
 
-# Run specific test categories
-python -m pytest tests/unit/ -v
-python -m pytest tests/integration/ -v
-python -m pytest tests/e2e/ -v
+# Compile and run tests (CI uses PYTHONPATH=src)
+python -m compileall -q src tests
+PYTHONPATH=src python -m pytest -q
 
-# Run with coverage
-python -m pytest tests/ --cov=codedna --cov-report=html
+# Syntax-check scripts and the VS Code extension
+bash -n scripts/install.sh
+bash -n scripts/git-hooks/pre-commit
+node --check ide-plugins/vscode/extension.js
 ```
+
+GitHub Actions runs the same compile, test, and syntax checks on pushes and
+pull requests. Actions are pinned by commit SHA, and Dependabot checks Python
+and GitHub Actions dependencies weekly.
 
 ### Project Structure
 
@@ -223,9 +228,16 @@ CodeDNA is designed with privacy as a core principle:
 - **No cloud dependencies** - All processing happens locally
 - **No author emails stored** - Per ADR-005
 - **No function bodies stored** - Only fingerprints (C2)
-- **Localhost only** - Daemon binds to 127.0.0.1 (C4)
-- **CSRF protection** - X-CodeDNA-Client header validation
-- **Rate limiting** - 100 req/min per client, 1000/min per IP
+- **Localhost only** - Daemon binds to 127.0.0.1 and rejects non-loopback clients (C4)
+- **CSRF hint header** - `X-CodeDNA-Client` is required, but it is a client identifier, not authentication. Unknown values share one rate-limit bucket.
+- **Rate limiting** - 100 req/min per client, 1000/min per IP; bounded internal maps
+- **Bounded file scanning** - `/api/v1/scan/file` only reads regular files up to 1 MiB; for a tracked repository, the file must be inside that repository root
+- **Config safety** - `~/.codedna` uses owner-only permissions and config writes are atomic
+- **PID safety** - daemon stop verifies that a PID file points to a CodeDNA process before signalling it
+- **Scanner safety** - subprocess output/error text is bounded, timeouts kill and reap the scanner, and oversized content is degraded with an error
+
+This is a local developer tool; it does not provide multi-user authentication.
+Do not expose the daemon port to untrusted networks.
 
 ---
 
