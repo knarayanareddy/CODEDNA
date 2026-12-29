@@ -1,4 +1,5 @@
 """Middleware for CodeDNA daemon."""
+import ipaddress
 import logging
 import time
 from collections import defaultdict
@@ -29,6 +30,16 @@ VALID_CLIENT_IDS = {
 }
 
 
+def normalize_client_id(raw_client_id: str | None) -> str:
+    """Map unknown client identifiers to one shared rate-limit bucket.
+
+    X-CodeDNA-Client is a client hint, not authentication. Mapping unknown values
+    prevents callers from bypassing the per-client limit by rotating the header.
+    """
+    normalized = (raw_client_id or "").lower().strip()
+    return normalized if normalized in VALID_CLIENT_IDS else "unknown"
+
+
 class ClientValidationMiddleware(BaseHTTPMiddleware):
     """
     Middleware that validates X-CodeDNA-Client header per design spec §8.1 and §9.3.
@@ -57,11 +68,8 @@ class ClientValidationMiddleware(BaseHTTPMiddleware):
             )
         
         # Normalize client ID (lowercase, strip whitespace)
-        normalized_id = client_id.lower().strip()
-        
-        # For now, log unknown clients but allow them (permissive mode)
-        # In stricter deployments, reject unknown clients
-        if normalized_id not in VALID_CLIENT_IDS:
+        raw_id = client_id.lower().strip()
+        if raw_id not in VALID_CLIENT_IDS:
             logger.debug(f"Unknown X-CodeDNA-Client: {client_id}")
         
         return await call_next(request)
@@ -89,6 +97,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         now = time.time()
         cutoff = now - window_seconds
         return [ts for ts in timestamps if ts > cutoff]
+
+    @staticmethod
+    def _prune_empty(bucket: dict) -> None:
+        """Drop empty/expired keys so the limiter cannot grow without bound."""
+        cutoff = time.time() - 60
+        for key in [k for k, v in bucket.items() if not v or v[-1] <= cutoff]:
+            bucket.pop(key, None)
     
     def _is_rate_limited(self, identifier: str, timestamps: list, limit: int) -> bool:
         """Check if an identifier has exceeded the rate limit."""
@@ -110,10 +125,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in EXEMPT_ENDPOINTS:
             return await call_next(request)
         
-        client_id = request.headers.get("X-CodeDNA-Client", "unknown").lower()
+        client_id = normalize_client_id(request.headers.get("X-CodeDNA-Client"))
         client_ip = request.client.host if request.client else "unknown"
         
         with self._lock:
+            if len(self._client_requests) > 100 or len(self._ip_requests) > 1000:
+                self._prune_empty(self._client_requests)
+                self._prune_empty(self._ip_requests)
             # Check client-based rate limit
             client_ts = self._client_requests[client_id]
             client_ts[:] = self._clean_old_requests(client_ts)
@@ -187,4 +205,11 @@ class LocalhostOnlyMiddleware(BaseHTTPMiddleware):
         )
     
     def _is_loopback(self, host: str) -> bool:
-        return host and (host.startswith("127.") or host == "::1" or host == "localhost")
+        if not host:
+            return False
+        if host.lower() == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False

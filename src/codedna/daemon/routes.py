@@ -41,6 +41,50 @@ class ExportRequest(BaseModel):
     confirmed: bool
 
 
+MAX_SCAN_FILE_BYTES = 1_048_576
+
+
+def _read_scan_content(conn, repo_id: str, file_path: str) -> str:
+    """Read a regular file for scanning, bounded by size and tracked-repo root."""
+    from pathlib import Path
+    from sqlalchemy import text
+
+    path = Path(file_path).expanduser()
+    try:
+        if not path.is_file():
+            return ""
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return ""
+
+    # If the repo is tracked, refuse files outside that repository root.
+    row = conn.execute(
+        text("SELECT path FROM repos WHERE id = :id AND deleted_at IS NULL"),
+        {"id": repo_id},
+    ).fetchone()
+    if row and row[0]:
+        repo_root = Path(row[0]).expanduser().resolve()
+        try:
+            resolved.relative_to(repo_root)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "FILE_OUTSIDE_REPO",
+                    "message": "File must be inside the tracked repository",
+                },
+            )
+
+    try:
+        if resolved.stat().st_size > MAX_SCAN_FILE_BYTES:
+            logger.warning("Skipping scan of oversized file: %s", resolved)
+            return ""
+        return resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        logger.debug("Could not read file for scan: %s", resolved)
+        return ""
+
+
 @router.get("/status", response_model=StatusResponse)
 async def get_status():
     from codedna.db.schema import get_schema_version, list_tracked_repos
@@ -184,22 +228,16 @@ async def scan_file(request: ScanFileRequest):
     
     try:
         conn = _get_conn()
-        fingerprint = get_active_fingerprint_for_repo(conn, request.repo_id)
-        conn.close()
-        
-        if not fingerprint:
-            return {"scan_id": scan_id, "dna_score": None, "explanation": explanation, "latency_ms": (time.time() - start_time) * 1000, "degraded": True}
-        
-        # Get baseline vector for comparison
-        baseline_vector = fingerprint.get("feature_vector")
-        
-        file_content = ""
         try:
-            from pathlib import Path
-            if Path(request.file_path).exists():
-                file_content = Path(request.file_path).read_text(errors="replace")
-        except:
-            pass
+            fingerprint = get_active_fingerprint_for_repo(conn, request.repo_id)
+            if not fingerprint:
+                return {"scan_id": scan_id, "dna_score": None, "explanation": explanation, "latency_ms": (time.time() - start_time) * 1000, "degraded": True}
+
+            # Get baseline vector for comparison
+            baseline_vector = fingerprint.get("feature_vector")
+            file_content = _read_scan_content(conn, request.repo_id, request.file_path)
+        finally:
+            conn.close()
         
         # Invoke scanner (uses Rust if available, falls back to Python baseline comparison)
         result = await invoke_scanner(
@@ -219,18 +257,22 @@ async def scan_file(request: ScanFileRequest):
                 verbosity="brief"
             )
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Scan failed: {e}")
         degraded = True
     
     conn = _get_conn()
-    fingerprint = get_active_fingerprint_for_repo(conn, request.repo_id)
-    if fingerprint:
-        now = utc_now()
-        conn.execute(text("INSERT INTO scan_results (id, repo_id, fingerprint_id, scan_type, trigger, file_path, dna_score, latency_ms, degraded, created_at) VALUES (:id, :repo_id, :fingerprint_id, :scan_type, :trigger, :file_path, :dna_score, :latency_ms, :degraded, :created_at)"),
-                     {"id": scan_id, "repo_id": request.repo_id, "fingerprint_id": fingerprint["id"], "scan_type": "file", "trigger": "ide_save", "file_path": request.file_path, "dna_score": dna_score, "latency_ms": (time.time() - start_time) * 1000, "degraded": 1 if degraded else 0, "created_at": now})
-        conn.commit()
-    conn.close()
+    try:
+        fingerprint = get_active_fingerprint_for_repo(conn, request.repo_id)
+        if fingerprint:
+            now = utc_now()
+            conn.execute(text("INSERT INTO scan_results (id, repo_id, fingerprint_id, scan_type, trigger, file_path, dna_score, latency_ms, degraded, created_at) VALUES (:id, :repo_id, :fingerprint_id, :scan_type, :trigger, :file_path, :dna_score, :latency_ms, :degraded, :created_at)"),
+                         {"id": scan_id, "repo_id": request.repo_id, "fingerprint_id": fingerprint["id"], "scan_type": "file", "trigger": "ide_save", "file_path": request.file_path, "dna_score": dna_score, "latency_ms": (time.time() - start_time) * 1000, "degraded": 1 if degraded else 0, "created_at": now})
+            conn.commit()
+    finally:
+        conn.close()
     
     # Emit scan complete event
     if dna_score is not None:

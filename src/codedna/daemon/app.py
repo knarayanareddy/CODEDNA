@@ -107,7 +107,8 @@ def create_app() -> FastAPI:
         index_file = get_dashboard_dir() / "index.html"
         if index_file.exists():
             return FileResponse(str(index_file))
-        return {"name": "CodeDNA", "version": "0.1.0", "status": "running", "docs": "/docs"}
+        from codedna import __version__
+        return {"name": "CodeDNA", "version": __version__, "status": "running", "docs": "/docs"}
     
     @app.get("/health")
     async def health():

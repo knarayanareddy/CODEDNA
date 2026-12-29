@@ -26,10 +26,10 @@ def get_daemon_pid() -> Optional[int]:
     try:
         pid = int(pid_file.read_text().strip())
         # Verify process is actually running
-        if _is_process_running(pid):
+        if pid > 1 and _is_process_running(pid):
             return pid
         else:
-            # Stale PID file - remove it
+            # Stale or invalid PID file - remove it
             pid_file.unlink()
             return None
     except (ValueError, IOError):
@@ -38,6 +38,8 @@ def get_daemon_pid() -> Optional[int]:
 
 def _is_process_running(pid: int) -> bool:
     """Check if a process with the given PID is running."""
+    if pid <= 1:
+        return False
     try:
         # On Unix, signal 0 checks if process exists without sending signal
         os.kill(pid, 0)
@@ -46,16 +48,37 @@ def _is_process_running(pid: int) -> bool:
         return False
 
 
+def _process_looks_like_codedna(pid: int) -> Optional[bool]:
+    """Return whether PID looks like a CodeDNA process (None if unknown)."""
+    try:
+        import psutil
+        proc = psutil.Process(pid)
+        cmdline = " ".join(proc.cmdline()).lower()
+        return "codedna" in cmdline
+    except ImportError:
+        pass
+    except Exception:
+        return False
+
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").lower()
+        return "codedna" in cmdline
+    except OSError:
+        return None
+
+
 def is_daemon_running() -> bool:
     """Check if the CodeDNA daemon is currently running."""
     return get_daemon_pid() is not None
 
 
 def write_pid_file(pid: int) -> None:
-    """Write the PID to the lockfile."""
+    """Write the PID to the lockfile with owner-only permissions."""
     pid_file = get_config_dir() / "daemon.pid"
     pid_file.parent.mkdir(parents=True, exist_ok=True)
-    pid_file.write_text(str(pid))
+    fd = os.open(pid_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(str(pid))
 
 
 def remove_pid_file() -> None:
@@ -124,7 +147,7 @@ def _start_daemon_windows(background: bool) -> bool:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=creation_flags,
-                cwd="/"
+                cwd=os.path.expanduser("~")
             )
             
             # Wait briefly for the daemon to start and write its PID
@@ -234,6 +257,12 @@ def stop_daemon(timeout: int = 10) -> bool:
     if pid is None:
         print("Daemon is not running.")
         return True  # Not running is considered "stopped"
+
+    looks_like_daemon = _process_looks_like_codedna(pid)
+    if looks_like_daemon is False:
+        print(f"Refusing to stop PID {pid}: it does not look like a CodeDNA process.")
+        remove_pid_file()
+        return False
     
     try:
         if sys.platform == "win32":
